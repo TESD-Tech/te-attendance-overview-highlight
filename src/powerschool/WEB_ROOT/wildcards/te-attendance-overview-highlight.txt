@@ -80,6 +80,20 @@
   }
 </style>
 <script>
+  // Inject PowerSchool Context and Preferences
+  let hasAdmin = false;
+  ~[if#adminRights.security.inrole=~[pref:te_attn_admin_groups]]
+  hasAdmin = true;
+  [/if#adminRights]
+
+  const psContext = {
+    schoolId: parseInt("~(curschoolid)", 10) || 0,
+    isDistrictOffice: parseInt("~(curschoolid)", 10) === 0,
+    distSettings: '~(getpref;te_attn_settings_dist)',
+    schoolSettings: '~(getvpref;te_attn_settings_sch)',
+    hasAdminRights: hasAdmin
+  };
+
   class AttendanceHighlighter {
     // Define all date configurations in one place
     static DATE_TYPES = {
@@ -141,24 +155,106 @@
       this.init();
     }
     loadSettings() {
+      // 1. Start with defaults
+      let finalSettings = { ...AttendanceHighlighter.DEFAULT_SETTINGS };
+
+      // 2. Load District Settings
+      let distSettings = {};
+      try {
+        if (psContext.distSettings && psContext.distSettings.trim() !== '') {
+          distSettings = JSON.parse(psContext.distSettings);
+        }
+      } catch (e) {
+        if (this.debugMode) console.error('Error loading district settings:', e);
+      }
+
+      // 3. Load School Settings
+      let schSettings = {};
+      try {
+        if (psContext.schoolSettings && psContext.schoolSettings.trim() !== '') {
+          schSettings = JSON.parse(psContext.schoolSettings);
+        }
+      } catch (e) {
+        if (this.debugMode) console.error('Error loading school settings:', e);
+      }
+
+      // 4. Load Individual Settings
+      let userSettings = {};
       try {
         const savedSettings = document.cookie.split('; ').find(row => row.startsWith('attendanceHighlightSettings='));
         if (savedSettings) {
-          return {
-            ...AttendanceHighlighter.DEFAULT_SETTINGS,
-            ...JSON.parse(decodeURIComponent(savedSettings.split('=')[1]))
-          };
+          userSettings = JSON.parse(decodeURIComponent(savedSettings.split('=')[1]));
         }
       } catch (error) {
-        if (this.debugMode) console.error('Error loading settings:', error);
+        if (this.debugMode) console.error('Error loading user settings:', error);
       }
-      return {
-        ...AttendanceHighlighter.DEFAULT_SETTINGS
-      };
+
+      // Store hierarchy locks for UI
+      this.isLockedByDistrict = !!distSettings.locked;
+      this.isLockedBySchool = !!schSettings.locked && !this.isLockedByDistrict;
+      this.isFullyLocked = this.isLockedByDistrict || this.isLockedBySchool;
+
+      // Merge based on locks
+      if (Object.keys(distSettings).length > 0) {
+        finalSettings = { ...finalSettings, ...distSettings };
+      }
+      if (Object.keys(schSettings).length > 0 && !this.isLockedByDistrict) {
+        finalSettings = { ...finalSettings, ...schSettings };
+      }
+      if (Object.keys(userSettings).length > 0 && !this.isFullyLocked) {
+        finalSettings = { ...finalSettings, ...userSettings };
+      }
+
+      return finalSettings;
     }
-    saveSettings() {
-      const settingsStr = encodeURIComponent(JSON.stringify(this.settings));
-      document.cookie = `attendanceHighlightSettings=${settingsStr}; path=/; max-age=31536000`; // 1 year
+
+    saveSettingsToServer(level, settingsData) {
+      const form = document.createElement('form');
+      form.method = 'POST';
+      form.action = '/admin/changesrecorded.white.html';
+      form.target = 'settings_iframe'; // Use iframe to submit silently
+      form.style.display = 'none';
+
+      let acValue = '';
+      if (level === 'district') {
+        acValue = `prefset;te_attn_settings_dist;${JSON.stringify(settingsData)}`;
+      } else if (level === 'school') {
+        acValue = `setvpref;te_attn_settings_sch;${JSON.stringify(settingsData)}`;
+      }
+
+      const input = document.createElement('input');
+      input.type = 'hidden';
+      input.name = 'ac';
+      input.value = acValue;
+      form.appendChild(input);
+
+      // Create an iframe to submit to without reloading the page
+      let iframe = document.getElementById('settings_iframe');
+      if (!iframe) {
+        iframe = document.createElement('iframe');
+        iframe.name = 'settings_iframe';
+        iframe.id = 'settings_iframe';
+        iframe.style.display = 'none';
+        document.body.appendChild(iframe);
+      }
+
+      document.body.appendChild(form);
+      form.submit();
+      
+      setTimeout(() => {
+        document.body.removeChild(form);
+      }, 1000);
+    }
+
+    saveSettings(level = 'user') {
+      if (level === 'user') {
+        const settingsStr = encodeURIComponent(JSON.stringify(this.settings));
+        document.cookie = `attendanceHighlightSettings=${settingsStr}; path=/; max-age=31536000`; // 1 year
+      } else if (level === 'district' && psContext.isDistrictOffice && psContext.hasAdminRights) {
+        this.saveSettingsToServer('district', this.settings);
+      } else if (level === 'school' && !psContext.isDistrictOffice && psContext.hasAdminRights) {
+        this.saveSettingsToServer('school', this.settings);
+      }
       this.applySettings();
     }
     applySettings() {
@@ -190,13 +286,17 @@
       const modal = document.createElement('div');
       modal.className = 'highlight-settings-modal';
 
+      let canEditColors = true;
+      if (this.isLockedByDistrict && !psContext.isDistrictOffice) canEditColors = false;
+      if (this.isFullyLocked && !psContext.hasAdminRights) canEditColors = false;
+
       const createSettingRow = (config) => `
         <div class="highlight-settings-row">
           <label>
-            <input type="checkbox" id="${config.enabledSetting}" ${this.settings[config.enabledSetting] ? 'checked' : ''}>
+            <input type="checkbox" id="${config.enabledSetting}" ${this.settings[config.enabledSetting] ? 'checked' : ''} ${canEditColors ? '' : 'disabled'}>
             ${config.label}
           </label>
-          <input type="color" id="${config.colorSetting}" value="${this.rgbToHex(this.settings[config.colorSetting])}">
+          <input type="color" id="${config.colorSetting}" value="${this.rgbToHex(this.settings[config.colorSetting])}" ${canEditColors ? '' : 'disabled'}>
         </div>
       `;
 
@@ -204,12 +304,46 @@
         .map(config => createSettingRow(config))
         .join('');
 
+      let adminSection = '';
+      if (psContext.hasAdminRights) {
+        if (psContext.isDistrictOffice) {
+          adminSection = `
+            <div style="margin-top: 15px; border-top: 1px solid #ccc; padding-top: 10px;">
+              <label style="display:flex; align-items:center; margin-bottom: 10px; color: #d32f2f;">
+                <input type="checkbox" id="locked" ${this.settings.locked ? 'checked' : ''} style="margin-right: 5px;">
+                <strong>Lock settings for all schools (District Override)</strong>
+              </label>
+              <button id="saveDistrict" style="width: 100%; margin-bottom: 5px;">Save for District</button>
+            </div>
+          `;
+        } else {
+          adminSection = `
+            <div style="margin-top: 15px; border-top: 1px solid #ccc; padding-top: 10px;">
+              <label style="display:flex; align-items:center; margin-bottom: 10px; color: #d32f2f;">
+                <input type="checkbox" id="locked" ${this.settings.locked ? 'checked' : ''} ${this.isLockedByDistrict ? 'disabled' : ''} style="margin-right: 5px;">
+                <strong>Lock settings for all users in this school</strong>
+              </label>
+              <button id="saveSchool" style="width: 100%; margin-bottom: 5px;" ${this.isLockedByDistrict ? 'disabled' : ''}>Save for School</button>
+            </div>
+          `;
+        }
+      }
+
+      let lockMessage = '';
+      if (this.isLockedByDistrict && !psContext.isDistrictOffice) {
+        lockMessage = `<div style="color: #d32f2f; margin-bottom: 10px; font-weight: bold;">Settings are locked by the District.</div>`;
+      } else if (this.isLockedBySchool && !psContext.isDistrictOffice) {
+        lockMessage = `<div style="color: #d32f2f; margin-bottom: 10px; font-weight: bold;">Settings are locked by the School.</div>`;
+      }
+
       modal.innerHTML = `
         <div class="highlight-settings-content">
           <h3>Highlight Settings</h3>
+          ${lockMessage}
           ${dateSettings}
-          <div class="highlight-settings-row" style="justify-content: space-between; margin-top: 20px;">
-            <button id="resetColors">Reset Colors</button>
+          ${adminSection}
+          <div class="highlight-settings-row" style="justify-content: space-between; margin-top: 10px;">
+            <button id="resetColors" ${canEditColors ? '' : 'disabled'}>Reset Colors</button>
             <button onclick="this.closest('.highlight-settings-modal').style.display='none'">Close</button>
           </div>
         </div>
@@ -221,7 +355,6 @@
         const settingName = target.id;
         let value = target.type === 'checkbox' ? target.checked : target.value;
         
-        // Convert hex to rgb when updating color
         if (target.type === 'color') {
           const r = parseInt(value.substr(1, 2), 16);
           const g = parseInt(value.substr(3, 2), 16);
@@ -230,18 +363,58 @@
         }
         
         this.settings[settingName] = value;
-        this.saveSettings();
+        
+        // Auto-save user settings if changing UI (unless clicking admin buttons)
+        if (canEditColors) {
+          this.saveSettings('user');
+        }
       };
 
       // Handle color reset functionality
       const resetButton = modal.querySelector('#resetColors');
-      resetButton.addEventListener('click', () => {
-        Object.values(this.dateConfigs).forEach(config => {
-          this.settings[config.colorSetting] = AttendanceHighlighter.DEFAULT_SETTINGS[config.colorSetting];
-          modal.querySelector(`#${config.colorSetting}`).value = this.rgbToHex(this.settings[config.colorSetting]);
+      if (resetButton) {
+        resetButton.addEventListener('click', () => {
+          if (!canEditColors) return;
+
+          // Always clear the local user cookie to remove personal overrides
+          document.cookie = "attendanceHighlightSettings=; expires=Thu, 01 Jan 1970 00:00:00 UTC; path=/;";
+
+          if (psContext.hasAdminRights) {
+            // Admins get factory defaults so they can optionally save them back to the District/School
+            this.settings = { ...AttendanceHighlighter.DEFAULT_SETTINGS };
+          } else {
+            // Regular users simply fall back to whatever the District/School has set (or factory if none)
+            this.settings = this.loadSettings();
+          }
+
+          // Update UI Inputs
+          Object.values(this.dateConfigs).forEach(config => {
+            const colorInput = modal.querySelector(`#${config.colorSetting}`);
+            const enabledInput = modal.querySelector(`#${config.enabledSetting}`);
+            if (colorInput) colorInput.value = this.rgbToHex(this.settings[config.colorSetting]);
+            if (enabledInput) enabledInput.checked = this.settings[config.enabledSetting];
+          });
+          
+          this.applySettings();
         });
-        this.saveSettings();
-      });
+      }
+
+      // Handle admin buttons
+      const saveDistrictBtn = modal.querySelector('#saveDistrict');
+      if (saveDistrictBtn) {
+        saveDistrictBtn.addEventListener('click', () => {
+          this.saveSettings('district');
+          alert('District settings saved successfully.');
+        });
+      }
+
+      const saveSchoolBtn = modal.querySelector('#saveSchool');
+      if (saveSchoolBtn) {
+        saveSchoolBtn.addEventListener('click', () => {
+          this.saveSettings('school');
+          alert('School settings saved successfully.');
+        });
+      }
 
       // Add change listeners to all inputs
       modal.querySelectorAll('input').forEach(input => {
@@ -282,8 +455,17 @@
       const modal = this.createSettingsModal();
       buttonRow.appendChild(this.createButton(this.buttonId, 'Jump to Today', () => this.jumpToDay(this.dateConfigs.today.titlePrefix, "Today")));
       buttonRow.appendChild(this.createButton('jump-to-yesterday-button', 'Jump to Yesterday', () => this.jumpToDay(this.dateConfigs.yesterday.titlePrefix, "Yesterday")));
-      buttonRow.appendChild(this.createButton('highlight-settings-button', 'Highlight Settings',
-        () => modal.style.display = 'block', 'highlight-settings-button'));
+      
+      // Hide the settings button from regular users if colors are locked
+      let showSettingsButton = true;
+      if (this.isFullyLocked && !psContext.hasAdminRights) {
+        showSettingsButton = false;
+      }
+      
+      if (showSettingsButton) {
+        buttonRow.appendChild(this.createButton('highlight-settings-button', 'Highlight Settings',
+          () => modal.style.display = 'block', 'highlight-settings-button'));
+      }
     }
     init() {
       const table = document.querySelector('#content-main');

@@ -1,0 +1,12 @@
+{
+  "pages": [
+    {
+      "htmlID": "navTeAttendanceOverviewHighlight",
+      "title": "Attendance Highlights",
+      "version": "26.07.05",
+      "sortOrder": 200,
+      "pageURL": "/admin/tech/information_services/te_attn_settings.html",
+      "parentHTMLID": "navSystemManagementSection"
+    }
+  ]
+}

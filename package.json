@@ -1,6 +1,6 @@
 {
   "name": "te-attendance-customizations",
-  "version": "25.07.02",
+  "version": "26.07.05",
   "description": "TESD Attendance Overview Customizations",
   "main": "index.js",
   "scripts": {
